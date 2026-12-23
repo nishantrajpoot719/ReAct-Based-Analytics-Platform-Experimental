@@ -492,9 +492,65 @@ if 'filters_created' not in st.session_state:
     st.session_state.filters_created = []
 cerebras_key = st.secrets.get("CEREBRAS_API_KEY")
 groq_key = st.secrets.get("GROQ_API_KEY")
-log_step("CONFIG: CEREBRAS_API_KEY set=%s", bool(cerebras_key))
+
+# Which provider the ReAct agent uses. Set LLM_PROVIDER = "groq" or "cerebras" in
+# secrets; if unset, Groq is used when its key exists, otherwise Cerebras.
+LLM_PROVIDER = str(st.secrets.get("LLM_PROVIDER") or ("groq" if groq_key else "cerebras")).strip().lower()
+# Groq counts max_tokens against the tokens-per-minute limit *before* running the
+# request, so a large value (the old 32000) gets every call rejected on the free
+# tier as "Request too large". Keep it modest; override with LLM_MAX_TOKENS.
+_DEFAULT_MAX_TOKENS = {"groq": 4096, "cerebras": 16000}
+def llm_max_tokens(provider: str) -> int:
+    return int(st.secrets.get("LLM_MAX_TOKENS") or _DEFAULT_MAX_TOKENS.get(provider, 4096))
+
+
+LLM_MAX_TOKENS = llm_max_tokens(LLM_PROVIDER)
+log_step(
+    "CONFIG: provider=%s max_tokens=%d CEREBRAS_API_KEY set=%s GROQ_API_KEY set=%s",
+    LLM_PROVIDER, LLM_MAX_TOKENS, bool(cerebras_key), bool(groq_key),
+)
 if not cerebras_key:
+    # The summariser always runs on Cerebras.
     st.session_state.summary_output = "API key not configured. Check Streamlit Cloud secrets."
+
+
+def agent_lm_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Return (dspy.LM kwargs, None) for the configured provider, or (None, error)."""
+    if LLM_PROVIDER == "groq":
+        if not groq_key:
+            return None, "GROQ_API_KEY is missing from Streamlit secrets (LLM_PROVIDER is groq)."
+        return {
+            "model": "groq/openai/gpt-oss-120b",
+            "api_key": groq_key,
+            "temperature": 1,
+            "max_tokens": llm_max_tokens(LLM_PROVIDER),
+        }, None
+    if LLM_PROVIDER == "cerebras":
+        if not cerebras_key:
+            return None, "CEREBRAS_API_KEY is missing from Streamlit secrets (LLM_PROVIDER is cerebras)."
+        return {
+            "model": "openai/gpt-oss-120b",
+            "api_key": cerebras_key,
+            "api_base": "https://api.cerebras.ai/v1",
+            "temperature": 1,
+            "max_tokens": llm_max_tokens(LLM_PROVIDER),
+        }, None
+    return None, f"Unknown LLM_PROVIDER '{LLM_PROVIDER}'. Use 'groq' or 'cerebras'."
+
+
+def explain_agent_error(exc: Exception) -> str:
+    """Turn common provider failures into an actionable message for the UI."""
+    text = str(exc)
+    low = text.lower()
+    if "request too large" in low or "tokens per minute" in low or "rate_limit" in low or "ratelimit" in type(exc).__name__.lower():
+        return (
+            f"The {LLM_PROVIDER} API rejected the request for size or rate limits. "
+            "Lower LLM_MAX_TOKENS in secrets, wait a minute, or switch LLM_PROVIDER. "
+            f"Details: {text[:300]}"
+        )
+    if "auth" in low or "api key" in low or "401" in low:
+        return f"The {LLM_PROVIDER} API key was rejected. Check the key in Streamlit secrets. Details: {text[:300]}"
+    return f"Agent run failed: {text[:500]}"
     
 def summarise_ticket():
     tickets = st.session_state.tickets[:100]
@@ -827,19 +883,12 @@ def run_agent_for(prefix, allowed_df=None, stream_area=None, conversation_placeh
         assistant_stream_placeholder.markdown("...")
 
     try:
-        log_step("AGENT[%s]: configuring dspy.LM and starting stream", prefix)
+        lm_kwargs, config_error = agent_lm_config()
+        if config_error:
+            raise RuntimeError(config_error)
+        log_step("AGENT[%s]: configuring dspy.LM (%s) and starting stream", prefix, lm_kwargs["model"])
         chunk_count = 0
-        with dspy.context(
-            lm=dspy.LM(
-                model="groq/openai/gpt-oss-120b",
-                # api_key=cerebras_key,
-                api_key=groq_key,
-                temperature=1,
-                max_tokens=32000,
-                # api_base="https://api.cerebras.ai/v1",
-                # api_base="https://api.groq.com/openai/v1",
-            )
-        ):
+        with dspy.context(lm=dspy.LM(**lm_kwargs)):
             for chunk in stream_main_agent(
                 user_query=query,
                 user_history=prior_user_history,
@@ -891,7 +940,7 @@ def run_agent_for(prefix, allowed_df=None, stream_area=None, conversation_placeh
     except Exception as exc:
         agent_logger.exception("AGENT[%s]: run FAILED", prefix)
         if status_placeholder:
-            status_placeholder.error(f"Agent run failed: {exc}")
+            status_placeholder.error(explain_agent_error(exc))
 
 
         if user_msgs:
@@ -991,10 +1040,9 @@ def run_agent_for(prefix, allowed_df=None, stream_area=None, conversation_placeh
         
         
 def render_app():
-    log_step("MAIN: detecting base theme")
-    base_theme = detect_base_theme()
-    palette = THEME_COLORS.get(base_theme, THEME_COLORS["light"])
-    log_step("MAIN: base_theme=%s, setting page config", base_theme)
+    # Must be the first Streamlit command: st_theme() renders a component, and
+    # Streamlit 1.42 raises if set_page_config comes after any element.
+    log_step("MAIN: setting page config")
     st.set_page_config(
     page_title="Customer Support Insights",
     page_icon="🧊",
@@ -1005,6 +1053,10 @@ def render_app():
     }, 
     initial_sidebar_state="expanded",
     )
+    log_step("MAIN: detecting base theme")
+    base_theme = detect_base_theme()
+    palette = THEME_COLORS.get(base_theme, THEME_COLORS["light"])
+    log_step("MAIN: base_theme=%s", base_theme)
     st.markdown(build_page_style(palette, base_theme), unsafe_allow_html=True)
     logo_path = "Frame 6.png"
     if os.path.exists(logo_path):
@@ -1276,11 +1328,12 @@ def render_app():
 
             chat_box = st.empty()
             render_conversation_for("filtered", chat_box)
+            filtered_stream_area = st.container()
 
             prompt = st.chat_input("Ask about these tickets", key="filtered_chat")
             if prompt:
                 st.session_state["filtered_full_query_text"] = prompt
-                run_agent_for("filtered", allowed_df=filtered_df, stream_area = stream_area, conversation_placeholder=chat_box, live_updates_placeholder = live_updates_placeholder)
+                run_agent_for("filtered", allowed_df=filtered_df, stream_area=filtered_stream_area, conversation_placeholder=chat_box, live_updates_placeholder=live_updates_placeholder)
 
         log_step("MAIN[tab_table]: 'View Filtered Tickets' expander done, opening 'Summarise Filtered Tickets'")
         with st.expander("Summarise Filtered Tickets"):

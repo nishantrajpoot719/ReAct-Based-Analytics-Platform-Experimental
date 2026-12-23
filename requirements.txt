@@ -3,7 +3,7 @@ agno==3.0.10
 openpyxl==3.1.5
 streamlit==1.42.0
 scikit-learn==1.9.1
-streamlit-theme==0.58.0
+st-theme==1.2.3
 pandas==2.3.3
 numpy==2.4.6
 plotly==7.1.0
